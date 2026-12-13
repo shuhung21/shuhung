@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Audit a collection of AI-agent skills (SKILL.md files) by subtraction.
+
+The rule this tool enforces: every addition must name what it replaces.
+A skill that cannot say what it removes is probably bloat.
+
+Checks
+------
+ERROR  missing title (no `# heading`)
+ERROR  missing description (no paragraph after the title)
+WARN   file longer than --max-lines (default 250)
+WARN   no `Replaces:` / `Removes:` / `Supersedes:` declaration
+WARN   duplicate title across skills
+WARN   description overlap with another skill (Jaccard >= --overlap)
+
+Usage
+-----
+    python3 skill_audit.py path/to/skills [more/paths ...]
+    python3 skill_audit.py path/to/skills --out report.md
+    python3 skill_audit.py path/to/skills --json
+
+Exit code is 1 when any ERROR is found (or any WARN with --strict),
+so the audit can run in CI. Standard library only.
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+STOPWORDS = {
+    "the", "and", "for", "with", "when", "user", "use", "using", "used",
+    "this", "that", "from", "into", "your", "you", "are", "will", "can",
+    "should", "must", "not", "only", "any", "all", "each", "other",
+    "skill", "skills", "agent", "help", "helps",
+}
+
+REPLACES_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(Replaces|Removes|Supersedes|取代|移除|廢止)\s*[:：]",
+    re.IGNORECASE | re.MULTILINE,
+)
+WORD_RE = re.compile(r"[a-z0-9]+")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def tokenize(text):
+    """Latin words (len >= 3, no stopwords) plus CJK bigrams."""
+    tokens = set()
+    for word in WORD_RE.findall(text.lower()):
+        if len(word) >= 3 and word not in STOPWORDS:
+            tokens.add(word)
+    for run in CJK_RE.findall(text):
+        for i in range(len(run) - 1):
+            tokens.add(run[i : i + 2])
+    return tokens
+
+
+def parse_skill(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    title = ""
+    description_lines = []
+    seen_title = False
+    for line in lines:
+        stripped = line.strip()
+        if not seen_title:
+            if stripped.startswith("# "):
+                title = stripped[2:].strip()
+                seen_title = True
+            continue
+        if not stripped:
+            if description_lines:
+                break
+            continue
+        if stripped.startswith("#"):
+            # Section headings before the first text block are skipped:
+            # many real skills go title -> section -> bullets.
+            if description_lines:
+                break
+            continue
+        description_lines.append(re.sub(r"^[-*]\s+", "", stripped))
+    description = " ".join(description_lines).strip()
+    return {
+        "path": str(path),
+        "name": path.parent.name,
+        "title": title,
+        "description": description,
+        "lines": len(lines),
+        "tokens": tokenize(title + " " + description),
+        "declares_replacement": bool(REPLACES_RE.search(text)),
+    }
+
+
+def find_skills(roots):
+    found = []
+    for root in roots:
+        root = Path(root)
+        if root.is_file() and root.name == "SKILL.md":
+            found.append(root)
+        elif root.is_dir():
+            found.extend(sorted(root.rglob("SKILL.md")))
+        else:
+            print(f"warning: skipping {root} (not found)", file=sys.stderr)
+    return found
+
+
+def audit(skills, max_lines=250, overlap_threshold=0.35):
+    findings = []  # (level, skill_name, message)
+    titles = {}
+    for s in skills:
+        if not s["title"]:
+            findings.append(("ERROR", s["name"], "missing title (no `# heading`)"))
+        elif s["title"] in titles:
+            findings.append(
+                ("WARN", s["name"], f"duplicate title also used by {titles[s['title']]}")
+            )
+        else:
+            titles[s["title"]] = s["name"]
+        if not s["description"]:
+            findings.append(("ERROR", s["name"], "missing description after title"))
+        if s["lines"] > max_lines:
+            findings.append(
+                ("WARN", s["name"], f"{s['lines']} lines (limit {max_lines}); split or cut")
+            )
+        if not s["declares_replacement"]:
+            findings.append(
+                (
+                    "WARN",
+                    s["name"],
+                    "no Replaces:/Removes: declaration; name what this skill removes",
+                )
+            )
+    for i, a in enumerate(skills):
+        for b in skills[i + 1 :]:
+            if not a["tokens"] or not b["tokens"]:
+                continue
+            jaccard = len(a["tokens"] & b["tokens"]) / len(a["tokens"] | b["tokens"])
+            if jaccard >= overlap_threshold:
+                findings.append(
+                    (
+                        "WARN",
+                        f"{a['name']} + {b['name']}",
+                        f"description overlap {jaccard:.2f}; merge, or sharpen triggers",
+                    )
+                )
+    return findings
+
+
+def render_markdown(skills, findings):
+    errors = [f for f in findings if f[0] == "ERROR"]
+    warns = [f for f in findings if f[0] == "WARN"]
+    out = [
+        "# Skill audit",
+        "",
+        f"- Skills audited: {len(skills)}",
+        f"- Errors: {len(errors)}",
+        f"- Warnings: {len(warns)}",
+        "",
+        "| Skill | Lines | Declares replacement |",
+        "| --- | ---: | --- |",
+    ]
+    for s in skills:
+        out.append(
+            f"| {s['name']} | {s['lines']} | {'yes' if s['declares_replacement'] else 'no'} |"
+        )
+    out.append("")
+    if findings:
+        out.append("## Findings")
+        out.append("")
+        for level, name, message in findings:
+            out.append(f"- **{level}** `{name}`: {message}")
+    else:
+        out.append("No findings. Every skill names what it replaces.")
+    out.append("")
+    return "\n".join(out)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("paths", nargs="+", help="skill folders or SKILL.md files")
+    parser.add_argument("--max-lines", type=int, default=250)
+    parser.add_argument("--overlap", type=float, default=0.35)
+    parser.add_argument("--out", help="write the Markdown report to this file")
+    parser.add_argument("--json", action="store_true", help="print JSON instead")
+    parser.add_argument("--strict", action="store_true", help="fail on warnings too")
+    args = parser.parse_args(argv)
+
+    skills = [parse_skill(p) for p in find_skills(args.paths)]
+    if not skills:
+        print("no SKILL.md files found", file=sys.stderr)
+        return 2
+    findings = audit(skills, args.max_lines, args.overlap)
+
+    if args.json:
+        payload = {
+            "skills": [
+                {k: v for k, v in s.items() if k != "tokens"} for s in skills
+            ],
+            "findings": [
+                {"level": lv, "skill": name, "message": msg}
+                for lv, name, msg in findings
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        report = render_markdown(skills, findings)
+        if args.out:
+            Path(args.out).write_text(report, encoding="utf-8")
+            print(f"report written to {args.out}")
+        else:
+            print(report)
+
+    has_error = any(f[0] == "ERROR" for f in findings)
+    has_warn = any(f[0] == "WARN" for f in findings)
+    return 1 if has_error or (args.strict and has_warn) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
