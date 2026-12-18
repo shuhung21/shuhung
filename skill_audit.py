@@ -6,8 +6,25 @@ A skill that cannot say what it removes is probably bloat.
 
 Checks
 ------
-ERROR  missing title (no `# heading`)
-ERROR  missing description (no paragraph after the title)
+ERROR  missing title (no `# heading` and no frontmatter `name:`)
+ERROR  missing description (no paragraph after the title and no
+       frontmatter `description:`)
+
+Both title/description formats are read: a `# heading` followed by a
+paragraph, or YAML frontmatter (`name:` / `description:`) at the top
+of the file.
+
+The description used for the overlap check comes from the first of
+these sources that provides one:
+
+1. frontmatter `description:` in SKILL.md
+2. `description:` in a sibling `skill.yaml`
+3. the first paragraph after the title
+
+Trigger descriptions (sources 1-2) are what agent runtimes match on,
+so they are compared first. Body paragraphs often open with shared
+boilerplate, which made unrelated skills look like duplicates; the
+body is only a fallback for collections with no trigger text at all.
 WARN   file longer than --max-lines (default 250)
 WARN   no `Replaces:` / `Removes:` / `Supersedes:` declaration
 WARN   duplicate title across skills
@@ -56,9 +73,62 @@ def tokenize(text):
     return tokens
 
 
+def parse_frontmatter(lines):
+    """Return {name, description} from a leading YAML frontmatter block.
+
+    Only the two keys the audit needs are read; values may be quoted or
+    folded across indented continuation lines. Returns {} when there is
+    no complete block, so a stray leading `---` never hides the body.
+    """
+    if not lines or lines[0].strip() != "---":
+        return {}
+    fields = {}
+    current = None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return fields
+        match = re.match(r"^(name|description)\s*:\s*(.*)$", line)
+        if match:
+            current = match.group(1)
+            fields[current] = match.group(2).strip().strip("'\"")
+        elif current and line[:1] in (" ", "\t") and line.strip():
+            fields[current] = (fields[current] + " " + line.strip()).strip()
+        elif line.strip():
+            current = None
+    return {}
+
+
+def parse_skill_yaml(skill_path):
+    """Return the `description:` from a sibling skill.yaml, or "".
+
+    Same deliberately small subset as the frontmatter parser: a
+    top-level `description:` key, optionally quoted or folded across
+    indented continuation lines. No YAML library, no surprises.
+    """
+    yaml_path = skill_path.parent / "skill.yaml"
+    if not yaml_path.is_file():
+        return ""
+    try:
+        lines = yaml_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    value = None
+    for line in lines:
+        match = re.match(r"^description\s*:\s*(.*)$", line)
+        if match:
+            value = match.group(1).strip().strip("'\"")
+        elif value is not None and line[:1] in (" ", "\t") and line.strip():
+            value = (value + " " + line.strip()).strip()
+        elif line.strip():
+            if value is not None:
+                break
+    return value or ""
+
+
 def parse_skill(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
+    frontmatter = parse_frontmatter(lines)
     title = ""
     description_lines = []
     seen_title = False
@@ -81,11 +151,22 @@ def parse_skill(path):
             continue
         description_lines.append(re.sub(r"^[-*]\s+", "", stripped))
     description = " ".join(description_lines).strip()
+    description_source = "body" if description else ""
+    yaml_description = parse_skill_yaml(path)
+    if yaml_description:
+        description = yaml_description
+        description_source = "skill.yaml"
+    if frontmatter.get("description"):
+        description = frontmatter["description"]
+        description_source = "frontmatter"
+    if not title:
+        title = frontmatter.get("name", "")
     return {
         "path": str(path),
         "name": path.parent.name,
         "title": title,
         "description": description,
+        "description_source": description_source,
         "lines": len(lines),
         "tokens": tokenize(title + " " + description),
         "declares_replacement": bool(REPLACES_RE.search(text)),
@@ -110,7 +191,9 @@ def audit(skills, max_lines=250, overlap_threshold=0.35):
     titles = {}
     for s in skills:
         if not s["title"]:
-            findings.append(("ERROR", s["name"], "missing title (no `# heading`)"))
+            findings.append(
+                ("ERROR", s["name"], "missing title (no `# heading` or frontmatter `name:`)")
+            )
         elif s["title"] in titles:
             findings.append(
                 ("WARN", s["name"], f"duplicate title also used by {titles[s['title']]}")
@@ -118,7 +201,13 @@ def audit(skills, max_lines=250, overlap_threshold=0.35):
         else:
             titles[s["title"]] = s["name"]
         if not s["description"]:
-            findings.append(("ERROR", s["name"], "missing description after title"))
+            findings.append(
+                (
+                    "ERROR",
+                    s["name"],
+                    "missing description (no frontmatter or skill.yaml `description:`, no paragraph after title)",
+                )
+            )
         if s["lines"] > max_lines:
             findings.append(
                 ("WARN", s["name"], f"{s['lines']} lines (limit {max_lines}); split or cut")
