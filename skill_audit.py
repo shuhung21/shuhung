@@ -29,15 +29,42 @@ WARN   file longer than --max-lines (default 250)
 WARN   no `Replaces:` / `Removes:` / `Supersedes:` declaration
 WARN   duplicate title across skills
 WARN   description overlap with another skill (Jaccard >= --overlap)
+WARN   description fell back to the body first paragraph (no
+       frontmatter or skill.yaml trigger text to match on)
+WARN   frontmatter description states no trigger conditions (no
+       "use when / use for / when ..." wording, in English or
+       Chinese; frontmatter is the format whose description field
+       is the trigger, so the contract applies there. skill.yaml
+       descriptions are platform capability summaries and are
+       guarded by the source-downgrade ratchet instead)
+
+Ratchet
+-------
+`--baseline FILE` records today's numbers (thresholds, error and
+warning totals, per-skill counts, overlap pairs). `--ratchet FILE`
+compares a later audit against that record and fails loudly when
+the collection got worse: more errors or warnings, a skill whose
+counts grew, a new overlap pair, a description source downgraded
+(frontmatter -> skill.yaml -> body -> missing), or a threshold
+loosened past the baseline (`--max-lines` raised, or `--overlap`
+raised so fewer pairs flag). Improvements pass and are reported.
+Counts are exact;
+there is no tolerance. A missing or unreadable baseline is an
+error (exit 2), never a silent pass. This replaces comparing two
+audit reports by eye. Mechanism adapted from the ratchet in
+addyosmani/agent-skills `constraint-driven-development` (MIT).
 
 Usage
 -----
     python3 skill_audit.py path/to/skills [more/paths ...]
     python3 skill_audit.py path/to/skills --out report.md
     python3 skill_audit.py path/to/skills --json
+    python3 skill_audit.py path/to/skills --baseline baseline.json
+    python3 skill_audit.py path/to/skills --ratchet baseline.json
 
-Exit code is 1 when any ERROR is found (or any WARN with --strict),
-so the audit can run in CI. Standard library only.
+Exit code is 1 when any ERROR is found (or any WARN with --strict,
+or any ratchet violation), so the audit can run in CI. Standard
+library only.
 """
 
 import argparse
@@ -59,6 +86,18 @@ REPLACES_RE = re.compile(
 )
 WORD_RE = re.compile(r"[a-z0-9]+")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+# Trigger wording: a description that says when the skill applies,
+# not only what it does. English and Chinese forms both count.
+TRIGGER_RE = re.compile(
+    r"\buse\s+(when|whenever|for|this)\b|\bwhen(ever)?\b|\btrigger"
+    r"|\binvoke\b|\bactivate\b"
+    r"|觸發|啟動|適用|使用時|用於|只在|明講|當[^，。；]{0,20}時",
+    re.IGNORECASE,
+)
+
+# Rank of each description source; a lower rank is a downgrade.
+SOURCE_RANK = {"": 0, "body": 1, "skill.yaml": 2, "frontmatter": 3}
 
 
 def tokenize(text):
@@ -208,6 +247,28 @@ def audit(skills, max_lines=250, overlap_threshold=0.35):
                     "missing description (no frontmatter or skill.yaml `description:`, no paragraph after title)",
                 )
             )
+        if s["description"] and s["description_source"] == "body":
+            findings.append(
+                (
+                    "WARN",
+                    s["name"],
+                    "description fell back to body first paragraph; "
+                    "add a frontmatter or skill.yaml trigger description",
+                )
+            )
+        if (
+            s["description"]
+            and s["description_source"] == "frontmatter"
+            and not TRIGGER_RE.search(s["description"])
+        ):
+            findings.append(
+                (
+                    "WARN",
+                    s["name"],
+                    "description states no trigger conditions; "
+                    "say when this skill applies (use when / use for ...)",
+                )
+            )
         if s["lines"] > max_lines:
             findings.append(
                 ("WARN", s["name"], f"{s['lines']} lines (limit {max_lines}); split or cut")
@@ -236,7 +297,119 @@ def audit(skills, max_lines=250, overlap_threshold=0.35):
     return findings
 
 
-def render_markdown(skills, findings):
+def _counts_by_skill(skills, findings):
+    counts = {
+        s["name"]: {
+            "lines": s["lines"],
+            "errors": 0,
+            "warnings": 0,
+            "description_source": s["description_source"],
+        }
+        for s in skills
+    }
+    pairs = []
+    for level, name, message in findings:
+        if " + " in name and "overlap" in message:
+            pairs.append(name)
+            continue
+        if name in counts:
+            counts[name]["errors" if level == "ERROR" else "warnings"] += 1
+    return counts, sorted(pairs)
+
+
+def build_baseline(skills, findings, max_lines=250, overlap_threshold=0.35):
+    """Snapshot today's audit numbers for a later ratchet comparison."""
+    counts, pairs = _counts_by_skill(skills, findings)
+    return {
+        "version": 1,
+        "thresholds": {"max_lines": max_lines, "overlap": overlap_threshold},
+        "totals": {
+            "skills": len(skills),
+            "errors": sum(1 for f in findings if f[0] == "ERROR"),
+            "warnings": sum(1 for f in findings if f[0] == "WARN"),
+        },
+        "skills": counts,
+        "overlap_pairs": pairs,
+    }
+
+
+def compare_ratchet(baseline, skills, findings, max_lines=250, overlap_threshold=0.35):
+    """Return (violations, improvements) of this audit vs a baseline.
+
+    Worse means: a threshold loosened past the baseline, error or
+    warning totals grew, one skill's counts grew, a new overlap
+    pair appeared, or a skill's description source was downgraded
+    (frontmatter -> skill.yaml -> body -> missing). The source
+    check guards the blind spot where removing a frontmatter
+    description silently falls back to body text and every count
+    stays the same. Baselines written before sources were recorded
+    skip this check. Anything else is an improvement or neutral.
+    """
+    violations = []
+    improvements = []
+    base_thresholds = baseline.get("thresholds", {})
+    base_max = base_thresholds.get("max_lines", 250)
+    base_overlap = base_thresholds.get("overlap", 0.35)
+    if max_lines > base_max:
+        violations.append(
+            f"max-lines loosened: baseline {base_max} -> {max_lines}; "
+            "tightening is silent, loosening must be loud"
+        )
+    if overlap_threshold > base_overlap:
+        violations.append(
+            f"overlap threshold loosened: baseline {base_overlap} -> {overlap_threshold}; "
+            "a higher threshold flags fewer pairs"
+        )
+    current = build_baseline(skills, findings, max_lines, overlap_threshold)
+    base_totals = baseline.get("totals", {})
+    for key in ("errors", "warnings"):
+        before = base_totals.get(key, 0)
+        after = current["totals"][key]
+        if after > before:
+            violations.append(f"{key} increased: baseline {before} -> {after}")
+        elif after < before:
+            improvements.append(f"{key} decreased: baseline {before} -> {after}")
+    base_skills = baseline.get("skills", {})
+    for name, now in sorted(current["skills"].items()):
+        before = base_skills.get(name)
+        if before is None:
+            if now["errors"] or now["warnings"]:
+                violations.append(
+                    f"new skill `{name}` arrives with {now['errors']} errors "
+                    f"and {now['warnings']} warnings"
+                )
+            continue
+        for key in ("errors", "warnings"):
+            if now[key] > before.get(key, 0):
+                violations.append(
+                    f"`{name}` {key} increased: baseline {before.get(key, 0)} -> {now[key]}"
+                )
+        before_source = before.get("description_source")
+        if before_source is not None:
+            before_rank = SOURCE_RANK.get(before_source, 0)
+            now_rank = SOURCE_RANK.get(now.get("description_source", ""), 0)
+            if now_rank < before_rank:
+                violations.append(
+                    f"`{name}` description source downgraded: "
+                    f"baseline {before_source or 'missing'} -> "
+                    f"{now.get('description_source') or 'missing'}"
+                )
+            elif now_rank > before_rank:
+                improvements.append(
+                    f"`{name}` description source upgraded: "
+                    f"baseline {before_source or 'missing'} -> "
+                    f"{now.get('description_source') or 'missing'}"
+                )
+    new_pairs = sorted(set(current["overlap_pairs"]) - set(baseline.get("overlap_pairs", [])))
+    for pair in new_pairs:
+        violations.append(f"new overlap pair: {pair}")
+    gone_pairs = sorted(set(baseline.get("overlap_pairs", [])) - set(current["overlap_pairs"]))
+    for pair in gone_pairs:
+        improvements.append(f"overlap pair resolved: {pair}")
+    return violations, improvements
+
+
+def render_markdown(skills, findings, ratchet=None):
     errors = [f for f in findings if f[0] == "ERROR"]
     warns = [f for f in findings if f[0] == "WARN"]
     out = [
@@ -261,6 +434,24 @@ def render_markdown(skills, findings):
             out.append(f"- **{level}** `{name}`: {message}")
     else:
         out.append("No findings. Every skill names what it replaces.")
+    if ratchet is not None:
+        violations, improvements = ratchet
+        out.append("")
+        out.append("## Ratchet")
+        out.append("")
+        if violations:
+            out.append("**FAIL** — the collection got worse than the baseline:")
+            out.append("")
+            for v in violations:
+                out.append(f"- {v}")
+        else:
+            out.append("**PASS** — no worse than the baseline.")
+        if improvements:
+            out.append("")
+            out.append("Improvements since the baseline:")
+            out.append("")
+            for i in improvements:
+                out.append(f"- {i}")
     out.append("")
     return "\n".join(out)
 
@@ -273,6 +464,16 @@ def main(argv=None):
     parser.add_argument("--out", help="write the Markdown report to this file")
     parser.add_argument("--json", action="store_true", help="print JSON instead")
     parser.add_argument("--strict", action="store_true", help="fail on warnings too")
+    parser.add_argument(
+        "--baseline",
+        metavar="FILE",
+        help="write today's audit numbers to FILE as a ratchet baseline",
+    )
+    parser.add_argument(
+        "--ratchet",
+        metavar="FILE",
+        help="fail if this audit is worse than the baseline in FILE",
+    )
     args = parser.parse_args(argv)
 
     skills = [parse_skill(p) for p in find_skills(args.paths)]
@@ -280,6 +481,35 @@ def main(argv=None):
         print("no SKILL.md files found", file=sys.stderr)
         return 2
     findings = audit(skills, args.max_lines, args.overlap)
+
+    ratchet = None
+    if args.ratchet:
+        try:
+            baseline = json.loads(Path(args.ratchet).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"ratchet baseline unreadable: {exc}", file=sys.stderr)
+            return 2
+        ratchet = compare_ratchet(
+            baseline, skills, findings, args.max_lines, args.overlap
+        )
+
+    if args.baseline:
+        if ratchet is not None and ratchet[0]:
+            print(
+                "baseline not updated: ratchet failed, keeping the old baseline",
+                file=sys.stderr,
+            )
+        else:
+            payload = build_baseline(skills, findings, args.max_lines, args.overlap)
+            try:
+                Path(args.baseline).write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                print(f"baseline unwritable: {exc}", file=sys.stderr)
+                return 2
+            print(f"baseline written to {args.baseline}", file=sys.stderr)
 
     if args.json:
         payload = {
@@ -291,9 +521,15 @@ def main(argv=None):
                 for lv, name, msg in findings
             ],
         }
+        if ratchet is not None:
+            payload["ratchet"] = {
+                "violations": ratchet[0],
+                "improvements": ratchet[1],
+                "passed": not ratchet[0],
+            }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        report = render_markdown(skills, findings)
+        report = render_markdown(skills, findings, ratchet)
         if args.out:
             Path(args.out).write_text(report, encoding="utf-8")
             print(f"report written to {args.out}")
@@ -302,7 +538,8 @@ def main(argv=None):
 
     has_error = any(f[0] == "ERROR" for f in findings)
     has_warn = any(f[0] == "WARN" for f in findings)
-    return 1 if has_error or (args.strict and has_warn) else 0
+    ratchet_failed = ratchet is not None and bool(ratchet[0])
+    return 1 if has_error or ratchet_failed or (args.strict and has_warn) else 0
 
 
 if __name__ == "__main__":
